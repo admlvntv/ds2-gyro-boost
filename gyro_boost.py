@@ -9,175 +9,448 @@
 Finds the code by pattern, so it can survive updates that only move it.
 Only the running process is modified. Exit codes: 0 ok, 2 game not running,
 3 code not recognised, 4 no permission, 1 anything else."""
-import math, os, re, signal, struct, sys, time
 
-GAME = 'DS2.exe'
-# The game converts raw gyro units to radians per second like this:
+# How it works
+#
+# The game converts each gyro axis from raw units to radians per second:
+#
 #     raw / 32767 * 2000 * pi / 180
-# BASE_SCALE is the "2000 * pi / 180" part. Storing BASE_SCALE * multiplier
-# in its place is what speeds up the horizontal axis.
-BASE_SCALE = 2000.0 * math.pi / 180.0
-# The patch. The original code uses two multiplications for the yaw axis, 4 bytes
-# each. They are replaced by one 8-byte multiplication that reads its value from
-# memory, so nothing around it has to move.
-ORIG = bytes.fromhex('c5ea59c5c5fa59dc')   # vmulss xmm0,xmm2,xmm5 ; vmulss xmm3,xmm0,xmm4
-NEW_OP = bytes.fromhex('c5ea591d')         # vmulss xmm3,xmm2,[rip+disp32]
+#
+# For the horizontal (yaw) axis, this script replaces the "* 2000 * pi / 180"
+# part with "* 2000 * pi / 180 * multiplier".
+#
+# Addresses called "rva" are relative to where DS2.exe is loaded in memory.
 
-def rx(s):
-    """Hex pattern to regex: '??' any byte, '<name' and '>' delimit a named group."""
-    out = b''
-    for t in s.split():
-        if t == '??': out += b'.'
-        elif t[0] == '<': out += b'(?P' + t.encode() + b'>'
-        elif t == '>': out += b')'
-        else: out += re.escape(bytes.fromhex(t))
-    return out
+import math
+import os
+import re
+import signal
+import struct
+import sys
+import time
+from typing import NamedTuple, Optional
 
-# The machine code of the conversion, with '??' where bytes may differ between
-# builds (stack positions and distances to constants). Named groups:
-#   full, dps, rad  distances to the constants 32767, 2000 and pi/180
-#   z, y            stack positions of the yaw and roll rates
-#   patch           the 8 bytes to replace (original or already patched)
-PATTERN = re.compile(
-    rx('c5 fa 10 35 <full ?? ?? ?? ?? > c5 fa 10 2d <dps ?? ?? ?? ?? > c5 fa 10 25 <rad ?? ?? ?? ?? >')
-    + b'.{40,160}?'                                         # accelerometer maths and pitch axis
-    + rx('c5 fa 10 4c 24 <z ?? > c5 ea 59 c4 c5 f2 5e d6 '  # load yaw rate, finish pitch, yaw / 32767
-         'c5 fa 10 4c 24 <y ?? > c5 fa 11 43 0c')           # load roll rate, store pitch
-    + b'(?P<patch>' + re.escape(ORIG) + b'|' + re.escape(NEW_OP) + b'.{4})'
-    + rx('c5 f2 5e c6 c5 f8 28 74 24 ?? c5 fa 59 d5 c5 f8 10 44 24 ?? '
-         'c5 fa 11 5b 10 c5 ea 59 dc c5 fa 11 5b 14'),      # store yaw, store roll
-    re.S)
+GAME_NAME = 'DS2.exe'
 
-# An expected problem: a message for the user plus the exit code to return.
-class Fail(Exception):
-    def __init__(self, code, msg): super().__init__(msg); self.code = code
+MIN_MULTIPLIER = 0.1
+MAX_MULTIPLIER = 10
 
-def text_section(read):
-    """Return (rva, size, file offset, raw size) of .text from PE headers."""
-    if read(0, 2) != b'MZ': raise Fail(3, 'Not a Windows executable.')
-    # Offset 0x3C of every Windows executable points to its PE header.
-    pe = struct.unpack('<I', read(0x3C, 4))[0]
-    if read(pe, 4) != b'PE\0\0': raise Fail(3, 'PE header not found.')
-    n, opt = struct.unpack('<H', read(pe + 6, 2))[0], struct.unpack('<H', read(pe + 20, 2))[0]
-    # Each 40-byte section entry starts with: name, size, RVA, file size, file offset.
-    secs = [struct.unpack('<8sIIII', read(pe + 24 + opt + 40 * i, 24)) for i in range(n)]
-    for name, vsize, rva, rsize, roff in secs:
-        if name.rstrip(b'\0') == b'.text': return rva, vsize, roff, rsize, secs
-    raise Fail(3, 'No .text section.')
+EXIT_ERROR = 1
+EXIT_NOT_RUNNING = 2
+EXIT_NOT_RECOGNISED = 3
+EXIT_NO_PERMISSION = 4
 
-def locate(text, rva, read_rva):
-    """Find the one gyro conversion. Returns (patch rva, constant rva, current multiplier or None)."""
-    good = []
-    for m in PATTERN.finditer(text):
-        # Follow each instruction's reference to the constant it loads. The distance
-        # is counted from the end of the instruction.
-        vals = [struct.unpack('<f', read_rva(rva + m.end(g) + struct.unpack('<i', m[g])[0], 4))[0]
-                for g in ('full', 'dps', 'rad')]
-        want = (32767.0, 2000.0, math.pi / 180)
-        # Steam stores pitch, roll, yaw rates as consecutive floats: yaw must follow roll.
-        if all(abs(v - w) <= w * 1e-4 for v, w in zip(vals, want)) and m['z'][0] == m['y'][0] + 4:
-            good.append(m)
-    # Anything other than exactly one match is too risky to patch.
-    if len(good) != 1:
-        raise Fail(3, f'Gyro code not recognised ({len(good)} matches). The game was probably updated; nothing changed.')
-    at, code = good[0].start('patch'), good[0]['patch']
-    # Already patched: read the current multiplier back from where it is stored.
-    if code != ORIG:
-        c = at + 8 + struct.unpack('<i', code[4:])[0]
-        if not 0 <= c <= len(text) - 4: raise Fail(3, 'Existing patch looks wrong; nothing changed.')
-        k = struct.unpack_from('<f', text, c)[0] / BASE_SCALE
-        if not 0.099 <= k <= 10.01: raise Fail(3, 'Existing patch looks wrong; nothing changed.')
-        return rva + at, rva + c, k
-    # Unused int3 padding between functions, near the patch, holds the 4-byte multiplier.
-    for p in re.finditer(b'\xcc{8,}', text[at:at + 0x100000]):
-        # Round up to a multiple of 4, so the value can be replaced in one step.
-        c = (rva + at + p.start() + 3) & ~3
-        if c + 4 <= rva + at + p.end(): return rva + at, c, None
-    raise Fail(3, 'No free space near the gyro code; nothing changed.')
+RAW_FULL_SCALE = 32767.0           # largest raw gyro value
+DEGREES_PER_SECOND = 2000.0        # rotation speed that value stands for
+RADIANS_PER_DEGREE = math.pi / 180
+NORMAL_SCALE = DEGREES_PER_SECOND * RADIANS_PER_DEGREE
 
-# Return (process ID, address where DS2.exe is loaded).
+# The original yaw code is two 4-byte multiplications:
+#     vmulss xmm0, xmm2, xmm5    (* 2000)
+#     vmulss xmm3, xmm0, xmm4    (* pi / 180)
+ORIGINAL_CODE = bytes.fromhex('c5ea59c5 c5fa59dc')
+
+# The patch is one 8-byte multiplication, so nothing around it has to move:
+#     vmulss xmm3, xmm2, [address of our own scale value]
+# These are its first 4 bytes. The other 4 are the distance to the scale value.
+PATCH_OPCODE = bytes.fromhex('c5ea591d')
+
+# x86 fills unused space between functions with this byte (int3). We keep our
+# 4-byte scale value in such a gap.
+PADDING_BYTE = b'\xcc'
+MIN_PADDING_LENGTH = 8
+PADDING_SEARCH_RANGE = 0x100000
+
+
+class GyroBoostError(Exception):
+    """An expected problem: a message for the user and the exit code to return."""
+
+    def __init__(self, exit_code, message):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class Section(NamedTuple):
+    """One section of a Windows executable, such as .text (the program code)."""
+    name: bytes
+    memory_size: int
+    rva: int
+    file_size: int
+    file_offset: int
+
+
+class GyroCode(NamedTuple):
+    """Where the gyro code is, and whether it is already patched."""
+    patch_rva: int                 # the 8 bytes we replace
+    scale_rva: int                 # where our scale value is stored
+    multiplier: Optional[float]    # None if the code is original
+
+
+# --- Finding the gyro code ---------------------------------------------------
+
+def hex_to_regex(hex_pattern):
+    """Turn a readable hex pattern into a regular expression for bytes.
+
+    '??' matches any byte. '<name ... >' captures the bytes in between.
+    """
+    regex = b''
+    for token in hex_pattern.split():
+        if token == '??':
+            regex += b'.'
+        elif token.startswith('<'):
+            regex += b'(?P' + token.encode() + b'>'
+        elif token == '>':
+            regex += b')'
+        else:
+            regex += re.escape(bytes.fromhex(token))
+    return regex
+
+
+# The machine code around the yaw conversion. Bytes that may differ between
+# game versions (stack positions, distances to constants) are '??'.
+GYRO_PATTERN = re.compile(
+    # Load the three constants. We capture the distance to each one.
+    hex_to_regex('c5 fa 10 35 <full_scale ?? ?? ?? ?? >')
+    + hex_to_regex('c5 fa 10 2d <degrees ?? ?? ?? ?? >')
+    + hex_to_regex('c5 fa 10 25 <radians ?? ?? ?? ?? >')
+
+    # Skip the accelerometer maths and most of the pitch axis.
+    + b'.{40,160}?'
+
+    + hex_to_regex('c5 fa 10 4c 24 <yaw_position ?? >')     # load raw yaw
+    + hex_to_regex('c5 ea 59 c4')                           # finish pitch
+    + hex_to_regex('c5 f2 5e d6')                           # yaw / 32767
+    + hex_to_regex('c5 fa 10 4c 24 <roll_position ?? >')    # load raw roll
+    + hex_to_regex('c5 fa 11 43 0c')                        # store pitch
+
+    # The 8 bytes we replace: either original or already patched.
+    + b'(?P<yaw_scaling>'
+    + re.escape(ORIGINAL_CODE) + b'|' + re.escape(PATCH_OPCODE) + b'.{4}'
+    + b')'
+
+    + hex_to_regex('c5 f2 5e c6')                           # roll / 32767
+    + hex_to_regex('c5 f8 28 74 24 ??')                     # restore a register
+    + hex_to_regex('c5 fa 59 d5')                           # roll * 2000
+    + hex_to_regex('c5 f8 10 44 24 ??')                     # load orientation
+    + hex_to_regex('c5 fa 11 5b 10')                        # store yaw
+    + hex_to_regex('c5 ea 59 dc')                           # roll * pi / 180
+    + hex_to_regex('c5 fa 11 5b 14'),                       # store roll
+    re.DOTALL)
+
+
+def read_sections(read):
+    """List the sections of a Windows executable.
+
+    read(offset, size) must return bytes counted from the start of the file
+    or of the loaded program. The headers are the same in both.
+    """
+    if read(0, 2) != b'MZ':
+        raise GyroBoostError(EXIT_NOT_RECOGNISED, 'Not a Windows executable.')
+
+    # Offset 0x3C always holds the position of the PE header.
+    pe_header = struct.unpack('<I', read(0x3C, 4))[0]
+    if read(pe_header, 4) != b'PE\0\0':
+        raise GyroBoostError(EXIT_NOT_RECOGNISED, 'PE header not found.')
+
+    section_count = struct.unpack('<H', read(pe_header + 6, 2))[0]
+    optional_header_size = struct.unpack('<H', read(pe_header + 20, 2))[0]
+    section_table = pe_header + 24 + optional_header_size
+
+    sections = []
+    for index in range(section_count):
+        # Entries are 40 bytes long. We only need the first 24.
+        entry = read(section_table + 40 * index, 24)
+        name, *numbers = struct.unpack('<8sIIII', entry)
+        sections.append(Section(name.rstrip(b'\0'), *numbers))
+    return sections
+
+
+def find_code_section(sections):
+    for section in sections:
+        if section.name == b'.text':
+            return section
+    raise GyroBoostError(EXIT_NOT_RECOGNISED, 'No .text section.')
+
+
+def is_gyro_conversion(match, code_rva, read_rva):
+    """Check that a pattern match really is the gyro conversion."""
+    expected_constants = {
+        'full_scale': RAW_FULL_SCALE,
+        'degrees': DEGREES_PER_SECOND,
+        'radians': RADIANS_PER_DEGREE,
+    }
+    for group, expected in expected_constants.items():
+        # x86 counts the distance to a constant from the end of the instruction.
+        distance = struct.unpack('<i', match[group])[0]
+        constant_rva = code_rva + match.end(group) + distance
+        value = struct.unpack('<f', read_rva(constant_rva, 4))[0]
+        if abs(value - expected) > expected * 1e-4:
+            return False
+
+    # Steam stores the pitch, roll and yaw rates one after another as 4-byte
+    # numbers, so yaw must come right after roll.
+    yaw_position = match['yaw_position'][0]
+    roll_position = match['roll_position'][0]
+    return yaw_position == roll_position + 4
+
+
+def read_existing_patch(code, code_rva, patch_offset):
+    """Describe a patch that an earlier run already applied."""
+    patch_end = patch_offset + len(ORIGINAL_CODE)
+    distance = struct.unpack_from('<i', code, patch_offset + len(PATCH_OPCODE))[0]
+    scale_offset = patch_end + distance
+
+    if 0 <= scale_offset <= len(code) - 4:
+        scale = struct.unpack_from('<f', code, scale_offset)[0]
+        multiplier = scale / NORMAL_SCALE
+        # Allow for tiny rounding differences at both ends of the range.
+        if MIN_MULTIPLIER * 0.99 <= multiplier <= MAX_MULTIPLIER * 1.001:
+            return GyroCode(code_rva + patch_offset, code_rva + scale_offset, multiplier)
+
+    raise GyroBoostError(EXIT_NOT_RECOGNISED,
+                         'Existing patch looks wrong; nothing changed.')
+
+
+def find_scale_storage(code, code_rva, patch_offset):
+    """Find 4 unused bytes after the gyro code to store our scale value in."""
+    search_area = code[patch_offset:patch_offset + PADDING_SEARCH_RANGE]
+    padding_pattern = re.escape(PADDING_BYTE) + b'{%d,}' % MIN_PADDING_LENGTH
+
+    for gap in re.finditer(padding_pattern, search_area):
+        gap_start = code_rva + patch_offset + gap.start()
+        gap_end = code_rva + patch_offset + gap.end()
+        # Round up to a multiple of 4, so the value can be updated in one step.
+        scale_rva = (gap_start + 3) // 4 * 4
+        if scale_rva + 4 <= gap_end:
+            return scale_rva
+
+    raise GyroBoostError(EXIT_NOT_RECOGNISED,
+                         'No free space near the gyro code; nothing changed.')
+
+
+def find_gyro_code(code, code_rva, read_rva):
+    """Find the gyro conversion in the program code and return a GyroCode."""
+    matches = [match for match in GYRO_PATTERN.finditer(code)
+               if is_gyro_conversion(match, code_rva, read_rva)]
+
+    # With anything other than exactly one match, patching would be a guess.
+    if len(matches) != 1:
+        raise GyroBoostError(
+            EXIT_NOT_RECOGNISED,
+            f'Gyro code not recognised ({len(matches)} matches). '
+            'The game was probably updated; nothing changed.')
+
+    match = matches[0]
+    patch_offset = match.start('yaw_scaling')
+    if match['yaw_scaling'] != ORIGINAL_CODE:
+        return read_existing_patch(code, code_rva, patch_offset)
+
+    scale_rva = find_scale_storage(code, code_rva, patch_offset)
+    return GyroCode(code_rva + patch_offset, scale_rva, multiplier=None)
+
+
+# --- Working with the running game -------------------------------------------
+
 def find_game():
-    hits = []
-    for p in filter(str.isdigit, os.listdir('/proc')):
+    """Return (process ID, address where DS2.exe is loaded)."""
+    games = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
-            # crs-handler.exe (crash reporter) maps the same file, so match the process name.
-            if open(f'/proc/{p}/comm').read().strip() != GAME: continue
-            # The mapping at file offset 0 is the start of the loaded executable.
-            for line in open(f'/proc/{p}/maps'):
-                f = line.rstrip('\n').split(None, 5)
-                if len(f) == 6 and f[5].endswith('/' + GAME) and int(f[2], 16) == 0:
-                    hits.append((int(p), int(f[0].split('-')[0], 16))); break
-        except OSError: pass
-    if not hits: raise Fail(2, 'Game is not running.')
-    if len(hits) > 1: raise Fail(1, f'More than one game process: {hits}')
-    return hits[0]
+            # The game's crash reporter (crs-handler.exe) also loads DS2.exe,
+            # so check the process name and not just the loaded file.
+            with open(f'/proc/{pid}/comm') as name_file:
+                if name_file.read().strip() != GAME_NAME:
+                    continue
+            with open(f'/proc/{pid}/maps') as maps_file:
+                load_address = find_load_address(maps_file)
+        except OSError:
+            continue    # the process ended, or belongs to another user
+        if load_address is not None:
+            games.append((int(pid), load_address))
 
-# True once the process is paused. The state follows the name in /proc/PID/stat.
-def stopped(pid):
-    try: return open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[0] == 'T'
-    except OSError: return False
+    if not games:
+        raise GyroBoostError(EXIT_NOT_RUNNING, 'Game is not running.')
+    if len(games) > 1:
+        raise GyroBoostError(EXIT_ERROR, f'More than one game process: {games}')
+    return games[0]
 
-# Run the same search on a DS2.exe on disk, without the game running.
+
+def find_load_address(maps_file):
+    """Find where DS2.exe starts in a process's list of memory mappings."""
+    for line in maps_file:
+        # Fields: address range, permissions, file offset, device, inode, path
+        fields = line.rstrip('\n').split(None, 5)
+        if len(fields) < 6:
+            continue
+        address_range, file_offset, path = fields[0], fields[2], fields[5]
+        if path.endswith('/' + GAME_NAME) and int(file_offset, 16) == 0:
+            return int(address_range.split('-')[0], 16)
+    return None
+
+
+class GameMemory:
+    """Reads and writes the running game's memory, using RVAs as addresses."""
+
+    def __init__(self, pid, load_address, writable):
+        self.load_address = load_address
+        try:
+            # Linux exposes another process's memory as a file.
+            self.file = open(f'/proc/{pid}/mem', 'r+b' if writable else 'rb', buffering=0)
+        except PermissionError:
+            raise GyroBoostError(EXIT_NO_PERMISSION,
+                                 'No permission to access the game; try again with sudo.')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception_details):
+        self.file.close()
+
+    def read(self, rva, size):
+        self.file.seek(self.load_address + rva)
+        data = b''
+        while len(data) < size:    # large reads can arrive in several parts
+            part = self.file.read(size - len(data))
+            if not part:
+                raise GyroBoostError(EXIT_ERROR, 'Could not read game memory.')
+            data += part
+        return data
+
+    def write(self, rva, data):
+        self.file.seek(self.load_address + rva)
+        self.file.write(data)
+        if self.read(rva, len(data)) != data:
+            raise GyroBoostError(EXIT_ERROR, 'Write did not stick.')
+
+
+class PausedProcess:
+    """Pauses a process inside a 'with' block, and always resumes it after."""
+
+    def __init__(self, pid):
+        self.pid = pid
+
+    def __enter__(self):
+        os.kill(self.pid, signal.SIGSTOP)
+        for _ in range(100):    # wait up to 1 second
+            if self.is_paused():
+                return self
+            time.sleep(0.01)
+        os.kill(self.pid, signal.SIGCONT)
+        raise GyroBoostError(EXIT_ERROR, 'Could not pause the game; nothing changed.')
+
+    def __exit__(self, *exception_details):
+        os.kill(self.pid, signal.SIGCONT)
+
+    def is_paused(self):
+        try:
+            with open(f'/proc/{self.pid}/stat') as stat_file:
+                # The state letter comes right after the name in parentheses.
+                state = stat_file.read().rsplit(')', 1)[1].split()[0]
+        except OSError:
+            return False
+        return state == 'T'
+
+
+# --- Commands ----------------------------------------------------------------
+
+def open_game(writable):
+    """Find the game and its gyro code. Returns (pid, memory, gyro code)."""
+    pid, load_address = find_game()
+    memory = GameMemory(pid, load_address, writable)
+    code_section = find_code_section(read_sections(memory.read))
+    code = memory.read(code_section.rva, code_section.memory_size)
+    return pid, memory, find_gyro_code(code, code_section.rva, memory.read)
+
+
+def show_status():
+    pid, memory, gyro = open_game(writable=False)
+    with memory:
+        if gyro.multiplier is None:
+            return f'pid {pid}: not patched'
+        return f'pid {pid}: horizontal gyro x{gyro.multiplier:g}'
+
+
+def apply_multiplier(multiplier):
+    pid, memory, gyro = open_game(writable=True)
+    with memory, PausedProcess(pid):
+        # Store the scale value first, so it is ready before any code uses it.
+        memory.write(gyro.scale_rva, struct.pack('<f', NORMAL_SCALE * multiplier))
+        if gyro.multiplier is None:
+            patch_end = gyro.patch_rva + len(ORIGINAL_CODE)
+            distance = struct.pack('<i', gyro.scale_rva - patch_end)
+            memory.write(gyro.patch_rva, PATCH_OPCODE + distance)
+    return f'pid {pid}: horizontal gyro x{multiplier:g} (code at RVA {gyro.patch_rva:#x})'
+
+
+def restore_original():
+    pid, memory, gyro = open_game(writable=True)
+    with memory:
+        if gyro.multiplier is None:
+            return f'pid {pid}: already original'
+        with PausedProcess(pid):
+            memory.write(gyro.patch_rva, ORIGINAL_CODE)
+            memory.write(gyro.scale_rva, PADDING_BYTE * 4)
+    return f'pid {pid}: original code restored'
+
+
 def check_file(path):
-    d = open(path, 'rb').read()
-    rva, _, roff, rsize, secs = text_section(lambda o, n: d[o:o + n])
-    def read_rva(r, n):
-        for _, _, va, rs, ro in secs:
-            if va <= r and r + n <= va + rs: return d[ro + r - va:ro + r - va + n]
-        raise Fail(3, 'Constant lies outside the file.')
-    at, c, k = locate(d[roff:roff + rsize], rva, read_rva)
-    return f'compatible: gyro code at RVA {at:#x}, storage at {c:#x}'
+    """Look for the gyro code in a DS2.exe on disk, without running the game."""
+    with open(path, 'rb') as exe_file:
+        file_data = exe_file.read()
 
-# Apply a multiplier, restore the original code, or report the current state.
-def run(arg):
-    k = None
-    if arg not in ('off', 'status'):
-        try: k = float(arg)
-        except ValueError: raise Fail(1, __doc__)
-        if not 0.1 <= k <= 10: raise Fail(1, 'Multiplier must be between 0.1 and 10.')
-    pid, base = find_game()
-    # /proc/PID/mem gives access to another process's memory as if it were a file.
-    try: m = open(f'/proc/{pid}/mem', 'rb' if arg == 'status' else 'r+b', buffering=0)
-    except PermissionError: raise Fail(4, 'No permission to access the game; try again with sudo.')
-    with m:
-        # Addresses are RVAs: offsets from where the executable is loaded.
-        def read(r, n):
-            m.seek(base + r); b = b''
-            while len(b) < n:
-                part = m.read(n - len(b))
-                if not part: raise Fail(1, 'Could not read game memory.')
-                b += part
-            return b
-        def write(r, b):
-            m.seek(base + r); m.write(b)
-            if read(r, len(b)) != b: raise Fail(1, 'Write did not stick.')
-        rva, size, *_ = text_section(read)
-        at, c, cur = locate(read(rva, size), rva, read)
-        if arg == 'status': return f'pid {pid}: ' + (f'horizontal gyro x{cur:g}' if cur else 'not patched')
-        if arg == 'off' and cur is None: return f'pid {pid}: already original'
-        # Pause the game while its code is being changed, and always resume it.
-        os.kill(pid, signal.SIGSTOP)
-        try:
-            for _ in range(100):
-                if stopped(pid): break
-                time.sleep(0.01)
-            else: raise Fail(1, 'Could not pause the game; nothing changed.')
-            if arg == 'off': write(at, ORIG); write(c, b'\xcc' * 4)
-            else:
-                # Store the value before the code that uses it. If the game is already
-                # patched, updating the value is enough.
-                write(c, struct.pack('<f', BASE_SCALE * k))
-                if cur is None: write(at, NEW_OP + struct.pack('<i', c - (at + 8)))
-        finally: os.kill(pid, signal.SIGCONT)
-    return f'pid {pid}: ' + ('original code restored' if arg == 'off' else f'horizontal gyro x{k:g} (code at RVA {at:#x})')
+    sections = read_sections(lambda offset, size: file_data[offset:offset + size])
+
+    def read_rva(rva, size):
+        # Sections sit at different places in the file than in memory.
+        for section in sections:
+            if section.rva <= rva and rva + size <= section.rva + section.file_size:
+                start = section.file_offset + rva - section.rva
+                return file_data[start:start + size]
+        raise GyroBoostError(EXIT_NOT_RECOGNISED, 'Constant lies outside the file.')
+
+    code_section = find_code_section(sections)
+    code_end = code_section.file_offset + code_section.file_size
+    code = file_data[code_section.file_offset:code_end]
+    gyro = find_gyro_code(code, code_section.rva, read_rva)
+    return f'compatible: gyro code at RVA {gyro.patch_rva:#x}, storage at {gyro.scale_rva:#x}'
+
+
+def parse_multiplier(text):
+    try:
+        multiplier = float(text)
+    except ValueError:
+        raise GyroBoostError(EXIT_ERROR, __doc__)
+    if not MIN_MULTIPLIER <= multiplier <= MAX_MULTIPLIER:
+        raise GyroBoostError(
+            EXIT_ERROR, f'Multiplier must be between {MIN_MULTIPLIER} and {MAX_MULTIPLIER}.')
+    return multiplier
+
+
+def run_command(arguments):
+    """Run the command given by the user and return the message to print."""
+    if len(arguments) == 2 and arguments[0] == '--check':
+        return check_file(arguments[1])
+    if len(arguments) != 1:
+        raise GyroBoostError(EXIT_ERROR, __doc__)
+
+    command = arguments[0]
+    if command == 'status':
+        return show_status()
+    if command == 'off':
+        return restore_original()
+    return apply_multiplier(parse_multiplier(command))
+
 
 def main():
-    a = sys.argv[1:]
     try:
-        if len(a) == 2 and a[0] == '--check': print(check_file(a[1]))
-        elif len(a) == 1: print(run(a[0]))
-        else: raise Fail(1, __doc__)
-    except Fail as e: print(e, file=sys.stderr); sys.exit(e.code)
-    except OSError as e: print(f'Error: {e}', file=sys.stderr); sys.exit(1)
+        print(run_command(sys.argv[1:]))
+    except GyroBoostError as error:
+        print(error, file=sys.stderr)
+        sys.exit(error.exit_code)
+    except OSError as error:
+        print(f'Error: {error}', file=sys.stderr)
+        sys.exit(EXIT_ERROR)
 
-if __name__ == '__main__': main()
+
+if __name__ == '__main__':
+    main()
