@@ -103,6 +103,9 @@ between functions. If there is not exactly one match, it changes nothing.
 Because it searches by pattern, it can survive updates that only move the code.
 Updates that change the function itself need a new pattern.
 
+[ANALYSIS.md](ANALYSIS.md) explains how the code was found, what the patch changes
+and how to find it again after an update.
+
 ## Support
 
 Provided as is. Fixes after game updates are not guaranteed.
